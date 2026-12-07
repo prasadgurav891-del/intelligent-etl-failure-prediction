@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS etl_executions (
  ended_at TIMESTAMPTZ, overall_status TEXT NOT NULL, error_type TEXT, error_message TEXT,
  random_seed BIGINT, source_size_bytes BIGINT, requested_record_limit BIGINT,
  effective_record_limit BIGINT, batch_size INTEGER, resource_memory_limit_bytes BIGINT,
+ configuration_metadata_error TEXT,
  task_count INTEGER NOT NULL DEFAULT 3
 );
 CREATE TABLE IF NOT EXISTS etl_task_metadata (
@@ -56,7 +57,9 @@ SELECT m.etl_run_id,
        h.historical_avg_duration_sec,
        h.historical_avg_cpu_percent,
        h.historical_avg_memory_percent,
-       CASE m.status WHEN 'SUCCESS' THEN 0 WHEN 'FAILURE' THEN 1 END AS task_failure
+       CASE m.status WHEN 'SUCCESS' THEN 0 WHEN 'FAILURE' THEN 1 END AS task_failure,
+       e.configuration_metadata_error,
+       m.resource_metrics_error
 FROM etl_task_metadata m
 JOIN etl_executions e USING (etl_run_id)
 LEFT JOIN LATERAL (

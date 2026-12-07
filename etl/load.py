@@ -26,9 +26,17 @@ def load_batch(conn, runs, jobs, steps, simulate_failure=False):
         _insert(conn, "jobs", JOB_COLS, jobs, ("token_permissions_json", "extra_json"))
         _insert(conn, "steps", STEP_COLS, steps, ("environment_json", "with_json", "commands_json", "parser_error_json", "extra_json"))
         if simulate_failure:
-            # Raise a PostgreSQL error after writes but before commit to exercise rollback.
+            # Raise an explicit PostgreSQL exception after writes but before commit.
+            # P0001 maps to psycopg2.errors.RaiseException; the surrounding transaction
+            # is rolled back below, so no data from this batch is committed.
             with conn.cursor() as cur:
-                cur.execute("SELECT 1 / 0")
+                cur.execute("""DO $etl_injected_failure$
+                    BEGIN
+                        RAISE EXCEPTION USING
+                            ERRCODE = 'P0001',
+                            MESSAGE = 'Injected database failure for DATABASE_FAILURE_SIMULATION';
+                    END;
+                    $etl_injected_failure$;""")
         conn.commit()
     except Exception:
         conn.rollback()

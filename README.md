@@ -19,7 +19,7 @@ python -m pip install -r requirements.txt
 Copy-Item .env.example .env
 ```
 
-Edit `.env` with PostgreSQL credentials and the dataset path. `python-dotenv` loads it automatically when the ETL starts. Alternatively set the variables individually with `$env:DB_HOST`, `$env:DB_PORT`, `$env:DB_NAME`, `$env:DB_USER`, `$env:DB_PASSWORD`, and `$env:GHALOGS_PATH`. `psutil` supplies process CPU and memory measures. If unavailable, those measures are null.
+Edit `.env` with PostgreSQL credentials and the dataset path. `python-dotenv` loads it automatically when the ETL starts. Alternatively set the variables individually with `$env:DB_HOST`, `$env:DB_PORT`, `$env:DB_NAME`, `$env:DB_USER`, `$env:DB_PASSWORD`, and `$env:GHALOGS_PATH`. Verify the active interpreter has `psutil` with `python -m pip show psutil` and `python -c "import psutil; print(psutil.__version__)"`. If its process/system counters are unavailable, measurements remain NULL and the reason is saved in `resource_metrics_error`.
 
 ## PostgreSQL setup
 
@@ -39,6 +39,12 @@ If the database already uses the earlier project schema, apply the migration bef
 
 ```powershell
 psql -h localhost -p 5432 -U postgres -d etl_failure_prediction -f database/migrations/001_pre_execution_features.sql
+```
+
+After migration 001, apply the diagnostics migration. It marks legacy values as unavailable without inventing settings or measurements, and exposes the reasons in the audit export:
+
+```powershell
+psql -h localhost -p 5432 -U postgres -d etl_failure_prediction -f database/migrations/002_execution_metadata_diagnostics.sql
 ```
 
 ## Run
@@ -64,7 +70,7 @@ Run all 580k+ source records once with:
 python -m etl.pipeline
 ```
 
-Export model-ready features to `data/processed/ml_training_data.csv`. Scenario, run ID, label source, and failure origin are written separately to `data/processed/ml_training_data_audit.csv`, so those outcome-revealing fields are not accidentally fed to the model:
+Export model-ready features to `data/processed/ml_training_data.csv`. Scenario, run ID, label source, failure origin, and configuration/resource diagnostic messages are written separately to `data/processed/ml_training_data_audit.csv`, so those outcome-revealing fields are not accidentally fed to the model:
 
 ```powershell
 python -m etl.export_ml_data
@@ -81,6 +87,11 @@ SELECT count(*) FROM steps;
 SELECT etl_run_id, scenario, overall_status FROM etl_executions ORDER BY started_at DESC LIMIT 10;
 SELECT task_name, failure_origin, task_failure, count(*) FROM ml_training_data GROUP BY task_name, failure_origin, task_failure;
 SELECT task_name, status, records_failed, error_type FROM etl_task_metadata ORDER BY metadata_id DESC LIMIT 12;
+SELECT etl_run_id, source_size_bytes, requested_record_limit, effective_record_limit,
+       batch_size, resource_memory_limit_bytes, configuration_metadata_error
+FROM etl_executions ORDER BY started_at DESC LIMIT 12;
+SELECT etl_run_id, task_name, cpu_percent, memory_percent, resource_metrics_error
+FROM etl_task_metadata ORDER BY metadata_id DESC LIMIT 12;
 ```
 
 Run the local unit tests:

@@ -44,3 +44,19 @@ def effective_record_limit(requested_limit, scenario):
     if scenario == "LARGE_DATA":
         return min(requested_limit * 5, 2**63 - 1) if requested_limit is not None else None
     return requested_limit
+
+
+def execution_insert_parameters(etl_run_id, scenario, seed, started_at, config, requested_limit):
+    """Return execution INSERT parameters in the schema's column order."""
+    return (
+        str(etl_run_id),
+        scenario,
+        started_at,
+        seed,
+        os.path.getsize(config.source_path),
+        requested_limit,
+        effective_record_limit(requested_limit, scenario),
+        config.batch_size,
+        config.resource_memory_limit_bytes,
+        3,
+    )

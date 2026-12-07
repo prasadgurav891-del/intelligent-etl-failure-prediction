@@ -7,7 +7,8 @@ PRE_EXECUTION_FEATURE_COLUMNS = (
     "historical_avg_duration_sec", "historical_avg_cpu_percent",
     "historical_avg_memory_percent",
 )
-AUDIT_COLUMNS = ("etl_run_id", "scenario", "failure_origin", "label_source")
+AUDIT_COLUMNS = ("etl_run_id", "scenario", "failure_origin", "label_source",
+                 "configuration_metadata_error", "resource_metrics_error")
 TARGET_COLUMN = "task_failure"
 INJECTED_FAILURE_TASK = {
     "INVALID_DATA": "transform",

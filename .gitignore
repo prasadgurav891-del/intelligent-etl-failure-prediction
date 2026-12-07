@@ -30,3 +30,12 @@ data/processed/
 # OS files
 .DS_Store
 Thumbs.db
+
+# PostgreSQL backups
+*.dump
+*.sql.gz
+
+# Environment and local data
+.env
+.env.*
+!.env.example

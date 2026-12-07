@@ -21,6 +21,8 @@ class TaskMeasurement:
             self._psutil = psutil
             self._process = psutil.Process()
             self._physical_memory = psutil.virtual_memory().total
+            if not self._physical_memory or self._physical_memory < 1:
+                raise OSError("physical memory total is unavailable")
         except (ImportError, OSError, AttributeError) as exc:
             self._psutil = self._process = None
             self._physical_memory = None
@@ -62,6 +64,8 @@ class TaskMeasurement:
 
     def finish(self):
         duration = max(0.0, self.elapsed)
+        if duration == 0.0 and self.resource_metrics_error is None:
+            self.resource_metrics_error = "No measured task operation was recorded"
         cpu = (100.0 * self._cpu_seconds / duration
                if self._process is not None and duration > 0 else None)
         memory = self._memory_percent_peak

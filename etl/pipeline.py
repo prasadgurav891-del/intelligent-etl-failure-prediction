@@ -1,13 +1,11 @@
 import argparse
-import os
 import time
 import uuid
 from datetime import datetime, timezone
 
 import psycopg2
 
-from etl.config import Config
-from etl.config import effective_record_limit
+from etl.config import Config, effective_record_limit, execution_insert_parameters
 from etl.extract import iter_runs
 from etl.load import load_batch
 from etl.transform import transform_run
@@ -19,14 +17,13 @@ def _now():
     return datetime.now(timezone.utc)
 
 
-def _insert_execution(conn, run_id, scenario, seed, config, requested_limit, effective_limit):
+def _insert_execution(conn, run_id, scenario, seed, config, requested_limit):
     with conn.cursor() as cur:
         cur.execute("""INSERT INTO etl_executions
           (etl_run_id,scenario,started_at,overall_status,random_seed,source_size_bytes,
            requested_record_limit,effective_record_limit,batch_size,resource_memory_limit_bytes,task_count)
-          VALUES (%s,%s,%s,'RUNNING',%s,%s,%s,%s,%s,%s,3)""",
-                    (str(run_id), scenario, _now(), seed, os.path.getsize(config.source_path),
-                     requested_limit, effective_limit, config.batch_size, config.resource_memory_limit_bytes))
+          VALUES (%s,%s,%s,'RUNNING',%s,%s,%s,%s,%s,%s,%s)""",
+                    execution_insert_parameters(run_id, scenario, seed, _now(), config, requested_limit))
     conn.commit()
 
 
@@ -64,8 +61,9 @@ def run_pipeline(config=None, limit=None, scenario="NORMAL", seed=None, run_id=N
                 cur.execute(open("database/schema.sql", encoding="utf-8").read())
         conn.commit()
         source_limit = effective_record_limit(limit, scenario)
-        _insert_execution(conn, run_id, scenario, seed, config, limit, source_limit)
+        _insert_execution(conn, run_id, scenario, seed, config, limit)
         stage_stats = {n: {"read": 0, "written": 0, "failed": 0} for n in ("extract", "transform", "load")}
+        task_errors = {n: None for n in ("extract", "transform", "load")}
         errors = []
         extraction = TaskMeasurement()
         transformation = TaskMeasurement()
@@ -78,13 +76,13 @@ def run_pipeline(config=None, limit=None, scenario="NORMAL", seed=None, run_id=N
 
         def on_bad(line_no, exc):
             malformed["n"] += 1
+            if task_errors["extract"] is None:
+                task_errors["extract"] = exc
             if len(errors) < 100:
                 errors.append(f"line {line_no}: {type(exc).__name__}: {exc}")
-            extraction.records_failed += 1
             stage_stats["extract"]["failed"] += 1
 
         def before_extract(line_no, line):
-            extraction.records_read += 1
             stage_stats["extract"]["read"] += 1
 
         def timed_runs():
@@ -98,6 +96,7 @@ def run_pipeline(config=None, limit=None, scenario="NORMAL", seed=None, run_id=N
                     return
                 finally:
                     extraction.end(token)
+                stage_stats["extract"]["written"] += 1
                 yield item
 
         def flush():
@@ -107,13 +106,13 @@ def run_pipeline(config=None, limit=None, scenario="NORMAL", seed=None, run_id=N
             try:
                 load_batch(conn, run_batch, job_batch, step_batch, simulate_failure=inject_load_failure)
                 load_failure_injected["done"] = load_failure_injected["done"] or inject_load_failure
-                loading.records_written += len(run_batch) + len(job_batch) + len(step_batch)
                 stage_stats["load"]["written"] += len(run_batch) + len(job_batch) + len(step_batch)
                 totals["runs"] += len(run_batch); totals["jobs"] += len(job_batch); totals["steps"] += len(step_batch)
-            except Exception:
+            except Exception as exc:
+                if task_errors["load"] is None:
+                    task_errors["load"] = exc
                 if scenario == "DATABASE_FAILURE_SIMULATION" and not load_failure_injected["done"]:
                     load_failure_injected["done"] = True
-                loading.records_failed += len(run_batch) + len(job_batch) + len(step_batch)
                 stage_stats["load"]["failed"] += len(run_batch) + len(job_batch) + len(step_batch)
                 raise
             finally:
@@ -139,27 +138,27 @@ def run_pipeline(config=None, limit=None, scenario="NORMAL", seed=None, run_id=N
             if scenario == "RESOURCE_STRESS":
                 active_task = "transform"
                 token = transformation.begin()
-                value = 1
-                for stress_i in range(200_000):
-                    value = (value * 33 + stress_i) % 1_000_003
-                sample_buffer = bytearray(8 * 1024 * 1024)
-                for stress_i in range(0, len(sample_buffer), 4096):
-                    sample_buffer[stress_i] = value % 256
-                transformation.end(token)
-                del sample_buffer
+                try:
+                    value = 1
+                    for stress_i in range(200_000):
+                        value = (value * 33 + stress_i) % 1_000_003
+                    sample_buffer = bytearray(8 * 1024 * 1024)
+                    for stress_i in range(0, len(sample_buffer), 4096):
+                        sample_buffer[stress_i] = value % 256
+                    del sample_buffer
+                finally:
+                    transformation.end(token)
             for run in timed_runs():
                 if scenario == "INVALID_DATA" and not invalid_injected["done"]:
                     invalid_injected["done"] = True
                     invalid_token = transformation.begin()
                     transformation.end(invalid_token)
-                    transformation.records_read += 1
-                    transformation.records_failed += 1
                     stage_stats["transform"]["read"] += 1
                     stage_stats["transform"]["failed"] += 1
+                    task_errors["transform"] = ValueError("Deterministic INVALID_DATA scenario record rejected during transform")
                     if len(errors) < 100:
-                        errors.append("Deterministic INVALID_DATA scenario record rejected during transform")
+                        errors.append(str(task_errors["transform"]))
                     continue
-                transformation.records_read += 1
                 stage_stats["transform"]["read"] += 1
                 active_task = "transform"
                 if scenario == "TRANSFORMATION_FAILURE" and totals["runs"] == 0:
@@ -173,17 +172,16 @@ def run_pipeline(config=None, limit=None, scenario="NORMAL", seed=None, run_id=N
                     r, j, s = transform_run(run)
                 except Exception as exc:
                     transformation.end(transform_token)
-                    transformation.records_failed += 1
                     stage_stats["transform"]["failed"] += 1
+                    if task_errors["transform"] is None:
+                        task_errors["transform"] = exc
                     if len(errors) < 100:
                         errors.append(str(exc))
                     continue
                 transformation.end(transform_token)
                 active_task = "extract"
                 run_batch.append(r); job_batch.extend(j); step_batch.extend(s)
-                transformation.records_written += 1 + len(j) + len(s)
                 stage_stats["transform"]["written"] += 1 + len(j) + len(s)
-                loading.records_read += 1 + len(j) + len(s)
                 stage_stats["load"]["read"] += 1 + len(j) + len(s)
                 if len(run_batch) >= config.batch_size:
                     active_task = "load"
@@ -204,17 +202,15 @@ def run_pipeline(config=None, limit=None, scenario="NORMAL", seed=None, run_id=N
         except Exception as exc:
             pipeline_error = exc
             failed_task = active_task
-            failed_counter = {"extract": (extraction, "extract"),
-                              "transform": (transformation, "transform"),
-                              "load": (loading, "load")}.get(active_task)
-            if failed_counter and not stage_stats[failed_counter[1]]["failed"]:
-                failed_counter[0].records_failed += 1
-                stage_stats[failed_counter[1]]["failed"] += 1
+            if task_errors[active_task] is None:
+                task_errors[active_task] = exc
+            if active_task in stage_stats and not stage_stats[active_task]["failed"]:
+                stage_stats[active_task]["failed"] += 1
         finally:
             # Persist one row per stage even when an injected/operational task failure occurs.
             for pos, name in enumerate(("extract", "transform", "load"), 1):
                 task = {"extract": extraction, "transform": transformation, "load": loading}[name]
-                task_error = pipeline_error if pipeline_error and name == failed_task else None
+                task_error = task_errors[name]
                 failed_position = {"extract": 1, "transform": 2, "load": 3}.get(failed_task)
                 task_status = "SKIPPED" if (scenario == "RESOURCE_THRESHOLD_FAILURE" and name == "extract" or failed_position and pos > failed_position) else None
                 failure_status = bool(task_error or stage_stats[name]["failed"])
